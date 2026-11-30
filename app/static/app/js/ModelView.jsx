@@ -566,7 +566,7 @@ class ModelView extends React.Component {
     return JSON.stringify({
         type: json.type,
         version: json.version,
-        measurements: json.measurements.map(m => Object.assign({}, m, {latlon: undefined})),
+        measurements: json.measurements.map(m => Object.assign({}, m, {latlon: undefined, color: undefined})),
         volumes: json.volumes,
         profiles: json.profiles,
         annotations: json.annotations,
