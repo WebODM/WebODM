@@ -27,6 +27,7 @@
         background: #33434a;
         text-shadow: none;
         cursor: move;
+        touch-action: none;
 
         .mv-panel-btn{
             flex: none;
@@ -150,5 +151,31 @@
                 height: 16px;
             }
         }
+    }
+
+    .mv-profile-resize-e, .mv-profile-resize-s, .mv-profile-resize-se{
+        position: absolute;
+        z-index: 3;
+        right: 0;
+        bottom: 0;
+        touch-action: none;
+    }
+
+    .mv-profile-resize-e{
+        top: 0;
+        width: 4px;
+        cursor: e-resize;
+    }
+
+    .mv-profile-resize-s{
+        left: 0;
+        height: 4px;
+        cursor: s-resize;
+    }
+
+    .mv-profile-resize-se{
+        width: 12px;
+        height: 12px;
+        cursor: se-resize;
     }
 }
