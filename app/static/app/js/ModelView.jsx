@@ -1412,11 +1412,12 @@ class ModelView extends React.Component {
   prioritizeNxtLoading = () => {
     const m = this.nxtObject;
     const busy = !!(m && m.visible && m.pendingRequests > 0);
-    if (busy && Potree.maxNodesLoading !== 0){
+    if (busy && !this.potreeMaxNodesLoading){
         this.potreeMaxNodesLoading = Potree.maxNodesLoading;
-        Potree.maxNodesLoading = 0;
-    }else if (!busy && Potree.maxNodesLoading === 0 && this.potreeMaxNodesLoading){
+        Potree.maxNodesLoading = 1;
+    }else if (!busy && this.potreeMaxNodesLoading){
         Potree.maxNodesLoading = this.potreeMaxNodesLoading;
+        this.potreeMaxNodesLoading = null;
     }
   }
 
@@ -1428,7 +1429,10 @@ class ModelView extends React.Component {
 
   stopPrioritizingNxt = () => {
     viewer.removeEventListener("update", this.prioritizeNxtLoading);
-    if (Potree.maxNodesLoading === 0 && this.potreeMaxNodesLoading) Potree.maxNodesLoading = this.potreeMaxNodesLoading;
+    if (this.potreeMaxNodesLoading){
+        Potree.maxNodesLoading = this.potreeMaxNodesLoading;
+        this.potreeMaxNodesLoading = null;
+    }
     this.nxtObject = null;
   }
 

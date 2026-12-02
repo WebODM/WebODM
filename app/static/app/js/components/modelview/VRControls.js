@@ -1798,13 +1798,14 @@ class VRControls{
           this.velocity.sub(planar.clampLength(0, DECELERATION * s * (grounded ? 1 : 0.7) * delta));
         }
 
+        let ground = null;
         if (tabletop){
           this.velocity.z = 0;
         }else{
           if (!this.grounded) this.velocity.z -= GRAVITY * s * delta;
           const reach = (FLOAT_HEIGHT + RADIUS + 0.15) * s;
           const top = this.position.clone().addScaledVector(UP, RADIUS * s);
-          const ground = this.raycast(top, top.clone().addScaledVector(UP, -reach));
+          ground = this.raycast(top, top.clone().addScaledVector(UP, -reach));
           const ascending = this.jumping && this.velocity.z > 0;
           this.grounded = !ascending && !!ground && ground.normal.z > MAX_SLOPE;
           if (this.jumping && !ascending) this.jumping = false;
@@ -1817,6 +1818,11 @@ class VRControls{
 
         this.velocity.clampLength(0, MAX_VELOCITY * s);
         this.position.addScaledVector(this.velocity, delta);
+
+        if (ground && this.grounded && this.position.z < ground.point.z){
+          this.position.z = ground.point.z;
+          this.velocity.z = Math.max(0, this.velocity.z);
+        }
 
         const floor = viewer.getBoundingBox().min.z;
         if (!tabletop && this.position.z < floor){

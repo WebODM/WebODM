@@ -328,6 +328,11 @@ def build_nxt(self, task_id):
         if not os.path.isfile(output):
             os.makedirs(os.path.dirname(output), exist_ok=True)
             tmp_out = output + ".tmp"
+
+            # This should never happen, but just in case..
+            if os.path.isfile(tmp_out):
+                raise Exception(f"Could not build NXT model for task {task_id} (tmp file exists)")
+
             try:
                 p = subprocess.Popen(["cnxt", "--progress", "-j", str(int(settings.WORKERS_MAX_THREADS)), "-o", tmp_out, input_glb],
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
