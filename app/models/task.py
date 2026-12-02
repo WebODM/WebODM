@@ -1698,6 +1698,12 @@ class Task(models.Model):
             return None
         return os.path.join(settings.MEDIA_CACHE, "task_assets", str(self.id))
     
+    def get_nxt_path(self):
+        cache_dir = self.get_task_assets_cache()
+        if cache_dir is None:
+            return None
+        return os.path.join(cache_dir, "model.nxt")
+
     def clear_task_assets_cache(self):
         d = self.get_task_assets_cache()
         if d is None:

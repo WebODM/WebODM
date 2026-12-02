@@ -176,6 +176,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     npm install -g webpack@5.89.0 webpack-cli@5.1.4
     # Install splat-tools
     curl -fsSL "https://github.com/uav4geo/Splat-Tools/releases/download/v1.0.3/splat-tools-1.0.3-$(uname -m)-linux.tar.gz" | tar -xz -C /usr/bin --strip-components=1 "splat-tools-1.0.3-$(uname -m)-linux/splat-tools" && /usr/bin/splat-tools --version
+    # Install cnxt
+    curl -fsSL "https://github.com/WebODM/CNXT/releases/download/v1.0.0/cnxt-1.0.0-$(uname -m)-linux.tar.gz" | tar -xz -C /usr/bin --strip-components=1 "cnxt-1.0.0-$(uname -m)-linux/cnxt" && /usr/bin/cnxt --help > /dev/null 2>&1
     # Cleanup of build requirements
     apt-get autoremove -y
     apt-get clean

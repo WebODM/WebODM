@@ -306,6 +306,81 @@ def process_splats(self, task_id, splats_file):
         if os.path.isfile(splats_file):
             os.unlink(splats_file)
 
+@app.task(bind=True, time_limit=settings.WORKERS_MAX_TIME_LIMIT)
+def build_nxt(self, task_id):
+    lock_id = 'nxt_lock_{}'.format(task_id)
+
+    def update_lock():
+        redis_client.expire(lock_id, 60)
+    cancel_monitor = setInterval(10, update_lock)
+
+    try:
+        logger.info("Building NXT model for task {}".format(task_id))
+        task = Task.objects.get(pk=task_id)
+
+        input_glb = task.get_check_file_asset_path('textured_model.glb')
+        if input_glb is None:
+            raise Exception("GLB asset does not exist")
+        if shutil.which("cnxt") is None:
+            raise Exception("cnxt is not available")
+
+        output = task.get_nxt_path()
+        if not os.path.isfile(output):
+            os.makedirs(os.path.dirname(output), exist_ok=True)
+            tmp_out = output + ".tmp"
+
+            # This should never happen, but just in case..
+            if os.path.isfile(tmp_out):
+                raise Exception(f"Could not build NXT model for task {task_id} (tmp file exists)")
+
+            try:
+                p = subprocess.Popen(["cnxt", "--progress", "-j", str(int(settings.WORKERS_MAX_THREADS)), "-o", tmp_out, input_glb],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                last_update = 0
+
+                # Parse progress percentage from stdout
+                for line in p.stdout:
+                    line = line.strip()
+                    if not line.endswith("%"):
+                        continue
+                    try:
+                        progress = int(line[:-1])
+                    except ValueError:
+                        continue
+                    now = time.time()
+                    if now - last_update >= 2:
+                        last_update = now
+                        self.update_state(state="PROGRESS", meta={"status": "build", "progress": progress})
+                
+                err = p.stderr.read().strip()
+                p.wait()
+
+                if p.returncode != 0 or not os.path.isfile(tmp_out):
+                    raise Exception(f"Could not build NXT model for task {task_id} (exit code {p.returncode})")
+
+                os.replace(tmp_out, output)
+            finally:
+                if os.path.isfile(tmp_out):
+                    os.unlink(tmp_out)
+
+        result = {'output': "ok"}
+        if settings.TESTING:
+            TestSafeAsyncResult.set(self.request.id, result)
+        return result
+    except Exception as e:
+        logger.error(str(e))
+
+        result = {'error': str(e)}
+        if settings.TESTING:
+            TestSafeAsyncResult.set(self.request.id, result)
+        return result
+    finally:
+        cancel_monitor()
+        try:
+            redis_client.delete(lock_id)
+        except redis.exceptions.RedisError:
+            pass
+
 @app.task(ignore_result=True)
 def check_quotas():
     profiles = Profile.objects.filter(quota__gt=-1)

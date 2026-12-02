@@ -7,6 +7,7 @@ import Standby from './components/Standby';
 import ShareButton from './components/ShareButton';
 import ImagePopup from './components/ImagePopup';
 import Utils from './classes/Utils';
+import Workers from './classes/Workers';
 import csrf from './django/csrf';
 import PropTypes from 'prop-types';
 import PluginsAPI from './classes/plugins/API';
@@ -66,6 +67,7 @@ class ModelView extends React.Component {
       showingTexturedModel: false,
       initializingModel: false,
       texModelLoadProgress: null,
+      texModelSlowBuild: false,
       showingSplats: false,
       initializingSplats: false,
       splatsLoadProgress: null,
@@ -360,7 +362,7 @@ class ModelView extends React.Component {
     viewer.setEDLEnabled(true);
     viewer.setFOV(60);
 
-    if (Utils.isIOS()){
+    if (Utils.isIOS() || Utils.isVRDevice()){
         viewer.setPointBudget(1000*1000);
     }else if (Utils.isMobile()){
         viewer.setPointBudget(2*1000*1000);
@@ -384,8 +386,14 @@ class ModelView extends React.Component {
         if (!vrButton) return;
 
         viewer.renderer.xr.enabled = true;
-        vrButton.onStart(() => viewer.dispatchEvent({type: "vr_start"}));
-        vrButton.onEnd(() => viewer.dispatchEvent({type: "vr_end"}));
+        vrButton.onStart(() => {
+            this.setNxtXROptions(true);
+            viewer.dispatchEvent({type: "vr_start"});
+        });
+        vrButton.onEnd(() => {
+            this.setNxtXROptions(false);
+            viewer.dispatchEvent({type: "vr_end"});
+        });
         this.vrButton = vrButton;
         this.setState({vr: true});
         this.autoVR();
@@ -867,6 +875,7 @@ class ModelView extends React.Component {
   componentWillUnmount(){
     offUnitSystemChanged(this.handleUnitSystemChanged);
     clearTimeout(this.saveSceneTimeout);
+    clearTimeout(this.slowBuildTimeout);
     clearInterval(this.sceneInterval);
     document.removeEventListener("visibilitychange", this.handlePageHide);
     for (const type of ["pointerdown", "pointerup", "keydown", "keyup", "input", "change"]) window.removeEventListener(type, this.handleActivity, true);
@@ -874,6 +883,10 @@ class ModelView extends React.Component {
     document.removeEventListener("keydown", this.handleKeyDown);
     this.smallScreen.removeEventListener("change", this.handleSmallScreen);
     viewer.roofTool.dispose();
+    if (this.nxtObject){
+        this.nxtObject.dispose();
+        this.stopPrioritizingNxt();
+    }
     this.highlight.dispose();
     this.reorient.dispose();
     this.setScale.dispose();
@@ -1255,12 +1268,180 @@ class ModelView extends React.Component {
     }
   }
 
+  loadNxtModule = (cb) => {
+    if (THREE.NXTObject){
+        cb();
+        return;
+    }
+
+    $.ajax({
+        url: "/static/app/js/vendor/nxt-three.min.js",
+        dataType: "script",
+        cache: true
+    }).done(() => {
+        if (THREE.NXTObject) cb();
+        else cb(new Error("Cannot load NXT renderer"));
+    }).fail(() => {
+        cb(new Error("Cannot load NXT renderer"));
+    });
+  }
+
+  nxtFilePath = () => {
+    return this.basePath() + '/textured_model/nxt/';
+  }
+
+  loadNxtModel = (fallback) => {
+    const url = this.nxtFilePath();
+    this.setState({texModelLoadProgress: 0});
+
+    $.ajax({
+        url,
+        type: 'HEAD'
+    }).done(() => {
+        this.loadNxt(url, fallback);
+    }).fail(xhr => {
+        if (xhr.status !== 404){
+            fallback(new Error(xhr.statusText));
+            return;
+        }
+
+        this.buildNxt(err => {
+            if (err) fallback(err);
+            else this.loadNxt(url, fallback, 60);
+        });
+    });
+  }
+
+  buildNxt = (cb) => {
+    this.setState({texModelLoadProgress: 0});
+    clearTimeout(this.slowBuildTimeout);
+    this.slowBuildTimeout = setTimeout(() => this.setState({texModelSlowBuild: true}), 15000);
+
+    const done = err => {
+        clearTimeout(this.slowBuildTimeout);
+        if (err) this.setState({texModelSlowBuild: false});
+        else this.setState({texModelLoadProgress: 60});
+        cb(err);
+    };
+
+    $.ajax({
+        url: this.nxtFilePath() + 'build',
+        type: 'POST'
+    }).done(res => {
+        if (!res.celery_task_id){
+            done();
+            return;
+        }
+
+        Workers.waitForCompletion(res.celery_task_id, err => {
+            done(err ? new Error(err) : undefined);
+        }, (status, progress) => {
+            this.setState({texModelLoadProgress: Math.round(progress * 0.6)});
+        });
+    }).fail(xhr => {
+        done(new Error(xhr.statusText));
+    });
+  }
+
+  loadNxt = (url, fallback, progressStart = 0) => {
+    this.loadNxtModule(err => {
+        if (err){
+            fallback(err);
+            return;
+        }
+
+        this.setState({texModelLoadProgress: progressStart});
+
+        const offset = {x: 0, y: 0};
+
+        let finished = false;
+        const nxt = new THREE.NXTObject(url, {
+            renderer: viewer.renderer,
+            material: new THREE.MeshBasicMaterial(),
+            cropVertices: this.getCropCoordinates(),
+            colorSpace: 'linear',
+            targetError: viewer.renderer.xr.isPresenting ? 0.5 : 1,
+            stripUploads: viewer.renderer.xr.isPresenting,
+            onUpdate: obj => {
+                if (finished) return;
+
+                const load = obj.initialLoad();
+                if (load.totalBytes > 0) this.setState({texModelLoadProgress: Math.round(progressStart + (100 - progressStart) * load.loadedBytes / load.totalBytes)});
+                if (!load.ready) return;
+
+                if (load.loadedBytes < load.totalBytes){
+                    fail(new Error("Cannot load NXT root nodes"));
+                    return;
+                }
+
+                finished = true;
+                this.modelReference = obj;
+                this.setPointCloudsVisible(false);
+                this.setState({
+                    initializingModel: false,
+                    showingTexturedModel: true,
+                    texModelLoadProgress: null,
+                    texModelSlowBuild: false
+                });
+            }
+        });
+
+        this.nxtObject = nxt;
+        viewer.addEventListener("update", this.prioritizeNxtLoading);
+
+        const fail = e => {
+            finished = true;
+            this.stopPrioritizingNxt();
+            this.modelRoot.remove(nxt);
+            nxt.dispose();
+            fallback(e);
+        };
+
+        nxt.ready.then(metadata => {
+            if (metadata && Array.isArray(metadata.rtc)){
+                offset.x = metadata.rtc[0];
+                offset.y = metadata.rtc[1];
+            }
+            nxt.translateX(offset.x);
+            nxt.translateY(offset.y);
+            this.modelRoot.add(nxt);
+        }).catch(fail);
+    });
+  }
+
+  prioritizeNxtLoading = () => {
+    const m = this.nxtObject;
+    const busy = !!(m && m.visible && m.pendingRequests > 0);
+    if (busy && !this.potreeMaxNodesLoading){
+        this.potreeMaxNodesLoading = Potree.maxNodesLoading;
+        Potree.maxNodesLoading = 1;
+    }else if (!busy && this.potreeMaxNodesLoading){
+        Potree.maxNodesLoading = this.potreeMaxNodesLoading;
+        this.potreeMaxNodesLoading = null;
+    }
+  }
+
+  setNxtXROptions = (xr) => {
+    if (!this.nxtObject) return;
+    this.nxtObject.setTargetError(xr ? 0.5 : 1);
+    this.nxtObject.options.stripUploads = xr;
+  }
+
+  stopPrioritizingNxt = () => {
+    viewer.removeEventListener("update", this.prioritizeNxtLoading);
+    if (this.potreeMaxNodesLoading){
+        Potree.maxNodesLoading = this.potreeMaxNodesLoading;
+        this.potreeMaxNodesLoading = null;
+    }
+    this.nxtObject = null;
+  }
+
   toggleTexturedModel = (show) => {
     if (show){
       // Need to load model for the first time?
       if (this.modelReference === null && !this.state.initializingModel){
 
-        this.setState({initializingModel: true});
+        this.setState({initializingModel: true, texModelLoadProgress: null});
 
         const addObject = (object, offset) => {
             object.translateX(offset.x);
@@ -1273,18 +1454,18 @@ class ModelView extends React.Component {
 
             this.setState({
                 initializingModel: false,
-                showingTexturedModel: true
+                showingTexturedModel: true,
+                texModelLoadProgress: null
             });
         }
 
-        if (this.getTexturedModelType() === 'gltf'){
+        const loadGlb = () => {
             this.loadGltf(this.glbFilePath(), (err, gltf) => {
                 if (err){
                     this.setState({initializingModel: false, error: err});
                     return;
                 }
-                this.setState({texModelLoadProgress: null});
-                
+
                 setTimeout(() => {
                     const offset = {x: 0, y: 0};
                     if (gltf.scene.CESIUM_RTC && gltf.scene.CESIUM_RTC.center){
@@ -1295,8 +1476,15 @@ class ModelView extends React.Component {
                     addObject(gltf.scene, offset);
                 }, 0);
             }, xhr => {
-                const progress = Math.round((xhr.loaded / xhr.total) * 100);
-                this.setState({texModelLoadProgress: progress});
+                if (xhr.total > 0) this.setState({texModelLoadProgress: Math.round((xhr.loaded / xhr.total) * 100)});
+            });
+        };
+
+        if (this.getTexturedModelType() === 'gltf'){
+            this.loadNxtModel(err => {
+                console.warn("Cannot load NXT model, falling back to GLB", err);
+                this.setState({texModelLoadProgress: 0, texModelSlowBuild: false});
+                loadGlb();
             });
         }else{
             // Legacy OBJ
@@ -1479,9 +1667,10 @@ class ModelView extends React.Component {
                     </div> : ""}
 
                     <Standby
-                    message={initializingSplats ? _("Loading splats...") : _("Loading textured model...")}
-                    show={initializing}
-                    progress={initializingSplats ? this.state.splatsLoadProgress : this.state.texModelLoadProgress}
+                      message={initializingSplats ? _("Loading splats...") : _("Loading textured model...")}
+                      submessage={!initializingSplats && this.state.texModelSlowBuild ? _("(Hang on, we're getting there)") : ""}
+                      show={initializing}
+                      progress={initializingSplats ? this.state.splatsLoadProgress : this.state.texModelLoadProgress}
                     />
 
                     <div className={"model-action-buttons " + (this.state.modalOpen ? "modal-open" : "") + (panel === "layers" || panel === "history" ? " panel-open" : "") + (panel === "settings" ? " hide" : "")}>

@@ -22,6 +22,12 @@
 		right: 0;
 		padding: 0;
 		color: white;
+		.standby-submessage{
+			font-size: 90%;
+			opacity: 0.8;
+			margin-top: -6px;
+			padding: 0 16px;
+		}
     }
 	.standby-progress{
 		.standby-bar{

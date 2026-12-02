@@ -59,6 +59,7 @@ const MAX_VELOCITY = 20;
 const SLEEP = 500;
 const EYE_HEIGHT = 1.8;
 const TABLE_RADIUS = 0.75;
+const PIN_HEIGHT = 0.03;
 
 const WATCH_POSITION = new THREE.Vector3(-0.04, -0.015, 0.18);
 const WATCH_FACE = new THREE.Vector3(-1, 0, 0);
@@ -80,6 +81,7 @@ const GRID = 32;
 const grids = new WeakMap();
 const UP = new THREE.Vector3(0, 0, 1);
 const AXES = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2);
+const TABLETOP_LASER_TILT = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -30 * Math.PI / 180);
 
 const sampleParabola = (start, direction, minZ, gravity, points, offset) => {
   const a = 0.5 * gravity;
@@ -214,10 +216,15 @@ class VRControls{
     this.loadingPanel.visible = false;
     this.headGroup.add(this.cover, this.loadingPanel);
 
+    this.teleportPick = null;
+    this.tabletopView = null;
+
     this.pins = new THREE.Group();
     this.pinGeometry = new THREE.ConeGeometry(0.5, 1, 4).rotateX(Math.PI).translate(0, 0.5, 0);
     this.pinMaterial = new THREE.MeshBasicMaterial({color: 0xff2222, transparent: true, opacity: 0.6, depthWrite: false});
     this.pinHoverMaterial = new THREE.MeshBasicMaterial({color: 0xff2222});
+    this.teleportPinMaterial = new THREE.MeshBasicMaterial({color: 0x3498db, transparent: true, opacity: 0.6, depthWrite: false});
+    this.teleportPinHoverMaterial = new THREE.MeshBasicMaterial({color: 0x3498db});
     this.dots = new THREE.Group();
     this.dotGeometry = new THREE.SphereGeometry(0.5, 16, 12);
 
@@ -272,7 +279,8 @@ class VRControls{
       let width = PALETTE_WIDTH;
       for (const row of rows){
         if (row.items[0].icon || row.items[0].glyph) continue;
-        row.widths = row.items.map(item => measure.measureText(item.label).width / 100 * (row.font || LABEL) + LABEL_PAD * 2);
+        row.widths = row.items.map(item => Math.max(measure.measureText(item.label).width, item.altLabel ? measure.measureText(item.altLabel).width : 0) / 100 * (row.font || LABEL) + LABEL_PAD * 2);
+        if (row.equal) row.widths = row.widths.map(() => Math.max(...row.widths));
         row.total = row.widths.reduce((a, b) => a + b, 0) + MARGIN * (row.items.length + 1);
         width = Math.max(width, row.total);
       }
@@ -329,7 +337,7 @@ class VRControls{
       return result;
     };
 
-    const paletteRows = [{title: _("Mode"), height: ROW, font: 0.011, items: [{group: "mode", key: "walk", label: _("Walk")}, {group: "mode", key: "tabletop", label: _("Tabletop")}]}];
+    const paletteRows = [{title: _("Mode"), height: ROW, font: 0.011, equal: true, items: [{group: "mode", key: "walk", label: _("Walk"), altLabel: _("Pick a spot")}, {group: "mode", key: "tabletop", label: _("Tabletop")}]}];
     if (modelTypes.length > 1) paletteRows.push({title: _("Model"), height: ROW, items: modelTypes.map(t => ({group: "model", key: t.type, label: t.label}))});
     paletteRows.push({title: _("Units"), height: ROW, items: Object.keys(systems).map(k => ({group: "units", key: k, label: systems[k].getName()}))});
     this.palettePanel = panel(paletteRows, WATCH_POSITION.clone().addScaledVector(WATCH_FACE, 0.07), new THREE.Matrix4().makeBasis(new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, -1, 0), new THREE.Vector3(-1, 0, 0)));
@@ -577,15 +585,14 @@ class VRControls{
     }
     const at = hand.pinch.clone().applyMatrix4(this.rig);
     const near = this.nearestEdge(at) || (this.deleting ? this.fingerTarget(hand).nearest : null);
-    const s = this.scale;
-    const h = 5 * 2 / 3 * this.unit / s, w = 1.875 * this.unit / s;
-    let best = null, bestD = w / 2 + 0.015;
+    let best = null, bestD = Infinity;
     for (const measurement of this.shown){
       measurement.points.forEach((point, index) => {
         const tip = (point.position || point).clone().applyMatrix4(this.rigInverse);
+        const {h, w} = this.pinSize(tip);
         tip.y += Math.min(h, Math.max(0, hand.pinch.y - tip.y));
         const d = hand.pinch.distanceTo(tip);
-        if (d < bestD){
+        if (d < w / 2 + 0.015 && d < bestD){
           bestD = d;
           best = {measurement, index};
         }
@@ -594,7 +601,7 @@ class VRControls{
     if (this.deleting){
       if (best) this.removePin(best.measurement, best.index);
       else if (near){
-        smoke(viewer, near, undefined, 3 * this.unit, 5 * 2 / 3 * this.unit);
+        this.smokeAt(near);
         if (near instanceof Potree.Profile) viewer.scene.removeProfile(near);
         else viewer.scene.removeMeasurement(near);
         this.editing.delete(near);
@@ -612,11 +619,25 @@ class VRControls{
     return false;
   }
 
+  pinSize(tip){
+    if (this.mode === "tabletop") return {h: PIN_HEIGHT, w: PIN_HEIGHT * 0.5625};
+    return {h: 2 / 3 * this.unit / this.scale, w: 0.3 * this.unit / this.scale};
+  }
+
+  smokeAt(measurement, index){
+    if (this.mode !== "tabletop"){
+      smoke(this.viewer, measurement, index, 0.5 * this.unit, 2 / 3 * this.unit);
+      return;
+    }
+    const point = measurement.points[index === undefined ? 0 : index];
+    const {h, w} = this.pinSize((point.position || point).clone().applyMatrix4(this.rigInverse));
+    smoke(this.viewer, measurement, index, w * 1.6 * this.scale, h * this.scale);
+  }
+
   removePin(measurement, index){
     const profile = measurement instanceof Potree.Profile;
-    const tabletop = this.mode === "tabletop";
     const last = measurement.points.length <= (profile ? 2 : measurement.showCoordinates ? 1 : measurement.closed || measurement.showCircle ? 3 : 2);
-    smoke(this.viewer, measurement, last ? undefined : index, (tabletop ? 3 : 0.5) * this.unit, (tabletop ? 5 : 1) * 2 / 3 * this.unit);
+    this.smokeAt(measurement, last ? undefined : index);
     measurement.removeMarker(index);
     if (!last) return false;
     if (profile) this.viewer.scene.removeProfile(measurement);
@@ -707,10 +728,16 @@ class VRControls{
     }
   }
 
+  laserQuaternion(hand){
+    if (this.mode !== "tabletop" || hand.tracked) return hand.ray.quaternion;
+    return hand.ray.quaternion.clone().multiply(TABLETOP_LASER_TILT);
+  }
+
   aimed(hand){
     const s = this.scale;
     const origin = hand.ray.position.clone().applyMatrix4(this.rig);
-    const direction = new THREE.Vector3(0, 0, -1).applyQuaternion(hand.ray.quaternion).applyQuaternion(this.rigQuaternion);
+    const laser = this.laserQuaternion(hand);
+    const direction = new THREE.Vector3(0, 0, -1).applyQuaternion(laser).applyQuaternion(this.rigQuaternion);
     for (const measurement of [...this.viewer.scene.measurements, ...this.viewer.scene.profiles]){
       if (!measurement.visible) continue;
       const points = measurement.points.map(p => p.position || p);
@@ -726,12 +753,12 @@ class VRControls{
         if (closest.distanceTo(direction.clone().multiplyScalar(t)) < Math.max(0.03 * s, t * 0.026)) return true;
       }
     }
-    const tabletop = this.mode === "tabletop";
-    const h = (tabletop ? 5 : 1) * 2 / 3 * this.unit / s, w = (tabletop ? 1.875 : 0.3) * this.unit / s;
-    const rayDirection = new THREE.Vector3(0, 0, -1).applyQuaternion(hand.ray.quaternion);
+    const rayDirection = new THREE.Vector3(0, 0, -1).applyQuaternion(laser);
     for (const measurement of this.shown){
       for (const point of measurement.points){
-        const a = (point.position || point).clone().applyMatrix4(this.rigInverse).sub(hand.ray.position);
+        const tip = (point.position || point).clone().applyMatrix4(this.rigInverse);
+        const {h, w} = this.pinSize(tip);
+        const a = tip.sub(hand.ray.position);
         const ud = h * rayDirection.y, denominator = h * h - ud * ud;
         const k = denominator > 1e-12 ? Math.min(1, Math.max(0, (ud * a.dot(rayDirection) - h * a.y) / denominator)) : 0;
         a.y += h * k;
@@ -759,6 +786,7 @@ class VRControls{
     this.budget = {type: null, last: 0, time: 0, frames: 0, steady: 0, trial: 0, settle: 0};
     this.measureMode = "measure";
     this.drag = null;
+    this.teleportPick = null;
     this.editHand = "right";
     this.hover = null;
     this.hits = new Set();
@@ -1216,6 +1244,7 @@ class VRControls{
     const roll = left && left.tracked ? Math.atan2(-new THREE.Vector3(0, 1, 0).applyQuaternion(left.anchor.quaternion).y, -new THREE.Vector3(1, 0, 0).applyQuaternion(left.anchor.quaternion).y) : 0;
     this.pointer.visible = false;
     let pointerT = Infinity;
+    const pointerQuaternion = right && this.laserQuaternion(right);
     this.panels.forEach((panel, i) => {
       if (!left) panel.visible = false;
       else if (!panel.visible && panelFacing[i] > 0.7 && (panel !== this.trayPanel || !left.tracked || this.trayPinch) && (panel !== this.palettePanel || !left.tracked || roll >= 15 * Math.PI / 180)) panel.visible = true;
@@ -1226,7 +1255,7 @@ class VRControls{
       const toPanel = left.anchor.matrix.clone().multiply(panel.group.matrix).invert();
       panel.tip = (right.poke || right.ray.position).clone().applyMatrix4(toPanel);
       const from = right.ray.position.clone().applyMatrix4(toPanel);
-      const direction = new THREE.Vector3(0, 0, -1).applyQuaternion(right.ray.quaternion).transformDirection(toPanel);
+      const direction = new THREE.Vector3(0, 0, -1).applyQuaternion(pointerQuaternion).transformDirection(toPanel);
       const t = direction.z < 0 ? (EXTRUDE - from.z) / direction.z : -1;
       const at = from.clone().addScaledVector(direction, t);
       if (t > 0 && t < 1 && t < pointerT && Math.abs(at.x) <= panel.width / 2 && Math.abs(at.y) <= panel.height / 2){
@@ -1236,7 +1265,7 @@ class VRControls{
         hover = rayHover = button || null;
         rayPress = button && trigger && !pinching ? button : null;
         this.pointer.position.copy(right.ray.position);
-        this.pointer.quaternion.copy(right.ray.quaternion);
+        this.pointer.quaternion.copy(pointerQuaternion);
         this.pointer.scale.set(1, 1, t);
         this.pointer.visible = true;
       }
@@ -1269,9 +1298,10 @@ class VRControls{
       this.drag = null;
     }
     let nearest = 200 * s;
+    const laser = laserHand && this.laserQuaternion(laserHand);
     const origin = laserHand && laserHand.ray.position.clone().applyMatrix4(this.rig);
-    const direction = laserHand && new THREE.Vector3(0, 0, -1).applyQuaternion(laserHand.ray.quaternion).applyQuaternion(this.rigQuaternion);
-    const forward = laserHand && new THREE.Vector3(0, 0, -1).applyQuaternion(laserHand.ray.quaternion);
+    const direction = laserHand && new THREE.Vector3(0, 0, -1).applyQuaternion(laser).applyQuaternion(this.rigQuaternion);
+    const forward = laserHand && new THREE.Vector3(0, 0, -1).applyQuaternion(laser);
     if (this.drag && laserHand){
       let ray = null;
       if (this.drag.creating) ray = direction;
@@ -1327,8 +1357,7 @@ class VRControls{
     let pinHover = null;
     let pinNearest = Infinity;
     let highlight = null;
-    const rayDirection = laserHand && new THREE.Vector3(0, 0, -1).applyQuaternion(laserHand.ray.quaternion);
-    const h = (tabletop ? 5 : 1) * 2 / 3 * this.unit / s, w = (tabletop ? 1.875 : 0.3) * this.unit / s;
+    const rayDirection = laserHand && new THREE.Vector3(0, 0, -1).applyQuaternion(laser);
     const unaimed = this.drag && this.drag.creating && !this.drag.aimed ? this.drag.measurement : null;
     const shown = new Set(this.editing);
     if (this.deleting){
@@ -1343,10 +1372,11 @@ class VRControls{
         if (pins === this.pins.children.length) this.pins.add(new THREE.Mesh(this.pinGeometry, this.pinMaterial));
         const pin = this.pins.children[pins++];
         const tip = (point.position || point).clone().applyMatrix4(this.rigInverse);
+        const {h, w} = this.pinSize(tip);
         pin.position.copy(tip);
         pin.scale.set(w, h, w);
         pin.visible = true;
-        pin.material = this.pinMaterial;
+        pin.material = measurement === this.teleportPick ? this.teleportPinMaterial : this.pinMaterial;
         if (this.drag && this.drag.measurement === measurement && this.drag.index === index) highlight = pin;
         if (tabletop && !this.drag){
           for (const hand of [left, right]){
@@ -1383,12 +1413,13 @@ class VRControls{
         if (dots === this.dots.children.length) this.dots.add(new THREE.Mesh(this.dotGeometry, this.pinHoverMaterial));
         const dot = this.dots.children[dots++];
         dot.position.copy(measurement.points[0].position).applyMatrix4(this.rigInverse);
+        const {w} = this.pinSize(dot.position);
         dot.scale.setScalar(tabletop ? w / 2 * 0.6 : w);
         dot.visible = true;
       }
     }
     for (let i = dots; i < this.dots.children.length; i++) this.dots.children[i].visible = false;
-    if (highlight) highlight.material = this.pinHoverMaterial;
+    if (highlight) highlight.material = highlight.material === this.teleportPinMaterial ? this.teleportPinHoverMaterial : this.pinHoverMaterial;
     if (pinHover) nearest = Math.min(nearest, pinNearest * s);
 
     if ((pinHover && (!this.hover || this.hover.measurement !== pinHover.measurement || this.hover.index !== pinHover.index)) || [...hits].some(m => !this.hits.has(m))) buzz(laserHand);
@@ -1410,7 +1441,7 @@ class VRControls{
         if (this.removePin(pinHover.measurement, pinHover.index)) hits.delete(pinHover.measurement);
         buzz(laserHand);
       }else if (first){
-        smoke(viewer, first, undefined, (tabletop ? 3 : 0.5) * this.unit, (tabletop ? 5 : 1) * 2 / 3 * this.unit);
+        this.smokeAt(first);
         if (first instanceof Potree.Profile) viewer.scene.removeProfile(first);
         else viewer.scene.removeMeasurement(first);
         this.editing.delete(first);
@@ -1445,7 +1476,7 @@ class VRControls{
     }
     if (this.laser.visible){
       this.laser.position.copy(laserHand.ray.position);
-      this.laser.quaternion.copy(laserHand.ray.quaternion);
+      this.laser.quaternion.copy(laser);
       this.laser.scale.set(1, 1, nearest / s);
     }
 
@@ -1464,7 +1495,7 @@ class VRControls{
     const top = EXTRUDE + POKE_RADIUS;
     for (const button of this.buttons){
       const tip = button.panel.tip;
-      const toggled = button.group === "delete" && this.deleting;
+      const toggled = (button.group === "delete" && this.deleting) || (button.group === "mode" && button.key === "walk" && !!this.teleportPick);
       const rest = toggled ? EXTRUDE * 2 / 3 : 0, depth = toggled ? EXTRUDE * 0.95 : TRAVEL;
       if (button === touched && button.panel.lastTipZ > top - 0.002 && tip.z < top + 0.04) button.engaged = true;
       if (button !== touched || tip.z < -0.04 || tip.z > top + 0.04) button.engaged = false;
@@ -1516,6 +1547,28 @@ class VRControls{
       this.setModelType(activated.key);
     }else if (activated && activated.group === "units"){
       setUnitSystem(activated.key);
+    }else if (activated && activated.group === "mode" && activated.key === "walk" && this.mode === "tabletop"){
+      const picking = !!this.teleportPick;
+      this.cancelCreation();
+      this.deleting = false;
+      if (picking) this.teleportPick = null;
+      else{
+        const measurement = new Potree.Measure();
+        measurement.showDistances = false;
+        measurement.showArea = false;
+        measurement.showAngles = false;
+        measurement.showCoordinates = false;
+        measurement.showHeight = false;
+        measurement.closed = true;
+        measurement.maxMarkers = 1;
+        measurement.name = _("Teleport");
+        measurement.addMarker(this.position.clone());
+        viewer.scene.addMeasurement(measurement);
+        this.measureMode = "measure";
+        this.editing.add(measurement);
+        this.drag = {hand: this.hands[this.editHand] || right, measurement, index: 0, creating: activated};
+        this.teleportPick = measurement;
+      }
     }else if (activated && activated.group === "mode" && activated.key !== this.mode){
       this.mode = activated.key;
       this.cancelCreation();
@@ -1526,15 +1579,44 @@ class VRControls{
       this.updating = true;
       this.lastUpdate = performance.now();
       if (this.mode === "walk") this.calibrate = this.recenter = true;
-      else this.place = true;
+      else if (this.tabletopView){
+        this.position.copy(this.tabletopView.position);
+        this.yaw = this.tabletopView.yaw;
+        this.scale = this.tabletopView.scale;
+      }else this.place = true;
       this.updateRig();
+    }
+
+    if (this.teleportPick){
+      const measurement = this.teleportPick;
+      if (!viewer.scene.measurements.includes(measurement)) this.teleportPick = null;
+      else if (!this.drag || this.drag.measurement !== measurement){
+        const target = measurement.points[0].position.clone();
+        viewer.scene.removeMeasurement(measurement);
+        this.editing.delete(measurement);
+        this.teleportPick = null;
+        this.tabletopView = {position: this.position.clone(), yaw: this.yaw, scale: this.scale};
+        this.mode = "walk";
+        this.deleting = false;
+        this.scale = this.unit;
+        this.position.copy(target);
+        this.velocity.set(0, 0, 0);
+        this.jumping = false;
+        this.grounded = false;
+        this.updating = true;
+        this.lastUpdate = performance.now();
+        this.calibrate = true;
+        this.recenter = false;
+        this.updateRig();
+      }
     }
 
     const modelType = this.getModelType();
     const units = getUnitSystem();
     for (const button of this.buttons){
-      const active = button.group === "tool" ? !!this.drag && this.drag.creating === button : button.group === "delete" ? this.deleting : button.group === "mode" ? button.key === this.mode : button.group === "units" ? button.key === units : button.key === modelType;
-      const state = `${active}|${button === hover}`;
+      const active = button.group === "tool" ? !!this.drag && this.drag.creating === button : button.group === "delete" ? this.deleting : button.group === "mode" ? button.key === (this.teleportPick ? "walk" : this.mode) : button.group === "units" ? button.key === units : button.key === modelType;
+      const label = button.altLabel && this.teleportPick ? button.altLabel : button.label;
+      const state = `${active}|${button === hover}|${label}`;
       if (state === button.state) continue;
       button.state = state;
       const canvas = button.texture.image;
@@ -1569,7 +1651,7 @@ class VRControls{
         c.fillStyle = "#ffffff";
         c.textAlign = "center";
         c.textBaseline = "middle";
-        c.fillText(button.label, canvas.width / 2, canvas.height / 2);
+        c.fillText(label, canvas.width / 2, canvas.height / 2);
       }
       button.texture.needsUpdate = true;
     }
@@ -1632,10 +1714,11 @@ class VRControls{
     if (teleportActive){
       const origin = right.ray.position.clone().applyMatrix4(this.rig);
       const direction = new THREE.Vector3(0, 0, 1).applyQuaternion(right.ray.quaternion).applyQuaternion(this.rigQuaternion).multiplyScalar(s);
-      sampleParabola(origin, direction, this.position.z - MAX_DROP * s, RAY_GRAVITY * s, this.rayPoints, 0);
+      const floor = Math.min(this.position.z - MAX_DROP * s, viewer.getBoundingBox().min.z - s);
+      sampleParabola(origin, direction, floor, RAY_GRAVITY * s, this.rayPoints, 0);
       this.hit = null;
       for (let i = 0; i < this.rayPoints.length - 1 && !this.hit; i++) this.hit = this.raycast(this.rayPoints[i], this.rayPoints[i + 1]);
-      sampleParabola(origin, direction, this.hit ? this.hit.point.z : this.position.z - MAX_DROP * s, RAY_GRAVITY * s, this.linePoints, 1);
+      sampleParabola(origin, direction, this.hit ? this.hit.point.z : floor, RAY_GRAVITY * s, this.linePoints, 1);
 
       if (this.hit){
         this.markerTarget.position.copy(this.hit.point);
@@ -1715,13 +1798,14 @@ class VRControls{
           this.velocity.sub(planar.clampLength(0, DECELERATION * s * (grounded ? 1 : 0.7) * delta));
         }
 
+        let ground = null;
         if (tabletop){
           this.velocity.z = 0;
         }else{
           if (!this.grounded) this.velocity.z -= GRAVITY * s * delta;
           const reach = (FLOAT_HEIGHT + RADIUS + 0.15) * s;
           const top = this.position.clone().addScaledVector(UP, RADIUS * s);
-          const ground = this.raycast(top, top.clone().addScaledVector(UP, -reach));
+          ground = this.raycast(top, top.clone().addScaledVector(UP, -reach));
           const ascending = this.jumping && this.velocity.z > 0;
           this.grounded = !ascending && !!ground && ground.normal.z > MAX_SLOPE;
           if (this.jumping && !ascending) this.jumping = false;
@@ -1734,6 +1818,11 @@ class VRControls{
 
         this.velocity.clampLength(0, MAX_VELOCITY * s);
         this.position.addScaledVector(this.velocity, delta);
+
+        if (ground && this.grounded && this.position.z < ground.point.z){
+          this.position.z = ground.point.z;
+          this.velocity.z = Math.max(0, this.velocity.z);
+        }
 
         const floor = viewer.getBoundingBox().min.z;
         if (!tabletop && this.position.z < floor){

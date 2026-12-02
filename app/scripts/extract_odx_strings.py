@@ -62,7 +62,7 @@ def extract_odx_strings(url, outfile):
             h = h.replace("\n", "")
             strings.append(h)
 
-    strings = list(set(strings))
+    strings = sorted(set(strings))
     print("Found %s ODX strings" % len(strings))
     if len(strings) > 0:
         with open(outfile, "w") as f:
