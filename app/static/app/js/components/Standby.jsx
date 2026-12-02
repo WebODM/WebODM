@@ -50,7 +50,7 @@ class Standby extends React.Component {
          style={{display: this.state.show ? "block" : "none"}}>
       <div className="cover" style={{opacity: this.props.opacity}}>&nbsp;</div>
       <div className="content">
-        {this.state.progress !== null ? (
+        {this.state.progress !== null && this.state.progress > 0 ? (
           <div className="standby-progress">
             <div className="standby-bar" style={{
               width: `${this.state.progress}%`,
