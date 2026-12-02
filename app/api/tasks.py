@@ -754,6 +754,61 @@ class TaskAssets(TaskNestedView):
         return download_file_response(request, asset_path, 'inline', accept_ranges=accept_ranges)
 
 """
+Multiresolution textured model (NXT)
+"""
+class TaskNxt(TaskNestedView):
+    def head(self, request, pk=None, project_pk=None):
+        task = self.get_and_check_task(request, pk)
+        nxt_path = task.get_nxt_path()
+        if nxt_path is None or not os.path.isfile(nxt_path):
+            raise exceptions.NotFound(_("Asset does not exist"))
+
+        # Postpone the cache cleanup
+        try:
+            os.utime(task.get_task_assets_cache())
+        except OSError:
+            pass
+
+        response = HttpResponse(status=status.HTTP_200_OK)
+        response['Content-Length'] = os.path.getsize(nxt_path)
+        response['Accept-Ranges'] = 'bytes'
+        return response
+
+    def get(self, request, pk=None, project_pk=None):
+        task = self.get_and_check_task(request, pk)
+        nxt_path = task.get_nxt_path()
+        if nxt_path is None or not os.path.isfile(nxt_path):
+            raise exceptions.NotFound(_("Asset does not exist"))
+        return download_file_response(request, nxt_path, 'inline', accept_ranges=True)
+
+class TaskNxtBuild(TaskNestedView):
+    def post(self, request, pk=None, project_pk=None):
+        task = self.get_and_check_task(request, pk)
+
+        if 'textured_model.glb' not in task.available_assets or task.get_check_file_asset_path('textured_model.glb') is None:
+            raise exceptions.ValidationError(detail=_("Task is missing a textured model"))
+
+        if os.path.isfile(task.get_nxt_path()):
+            return Response({'celery_task_id': None}, status=status.HTTP_200_OK)
+
+        # Only one build per task
+        lock_id = 'nxt_lock_{}'.format(task.id)
+
+        # redis.set/get could both return None in between finishing a build
+        # so attempt it 3 times just in case...
+        for attempt in range(3):
+            celery_task_id = str(uuidmod.uuid4())
+            if worker_tasks.redis_client.set(lock_id, celery_task_id, nx=True, ex=1800):
+                worker_tasks.build_nxt.apply_async(args=[task.id], task_id=celery_task_id)
+                return Response({'celery_task_id': celery_task_id}, status=status.HTTP_200_OK)
+
+            running_celery_id = worker_tasks.redis_client.get(lock_id)
+            if running_celery_id is not None:
+                return Response({'celery_task_id': running_celery_id.decode()}, status=status.HTTP_200_OK)
+
+        raise exceptions.APIException(_("Cannot start the build"))
+
+"""
 Relative-to-center coordinates
 """
 class TaskRtc(TaskNestedView):
