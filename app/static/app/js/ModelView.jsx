@@ -1291,24 +1291,9 @@ class ModelView extends React.Component {
   }
 
   loadNxtModel = (fallback) => {
-    const url = this.nxtFilePath();
-    this.setState({texModelLoadProgress: 0});
-
-    $.ajax({
-        url,
-        type: 'HEAD'
-    }).done(() => {
-        this.loadNxt(url, fallback);
-    }).fail(xhr => {
-        if (xhr.status !== 404){
-            fallback(new Error(xhr.statusText));
-            return;
-        }
-
-        this.buildNxt(err => {
-            if (err) fallback(err);
-            else this.loadNxt(url, fallback, 60);
-        });
+    this.buildNxt((err, built) => {
+        if (err) fallback(err);
+        else this.loadNxt(this.nxtFilePath(), fallback, built ? 0 : 60);
     });
   }
 
@@ -1317,11 +1302,11 @@ class ModelView extends React.Component {
     clearTimeout(this.slowBuildTimeout);
     this.slowBuildTimeout = setTimeout(() => this.setState({texModelSlowBuild: true}), 15000);
 
-    const done = err => {
+    const done = (err, built) => {
         clearTimeout(this.slowBuildTimeout);
         if (err) this.setState({texModelSlowBuild: false});
-        else this.setState({texModelLoadProgress: 60});
-        cb(err);
+        else if (!built) this.setState({texModelLoadProgress: 60});
+        cb(err, built);
     };
 
     $.ajax({
@@ -1329,7 +1314,7 @@ class ModelView extends React.Component {
         type: 'POST'
     }).done(res => {
         if (!res.celery_task_id){
-            done();
+            done(undefined, true);
             return;
         }
 

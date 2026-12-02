@@ -757,23 +757,6 @@ class TaskAssets(TaskNestedView):
 Multiresolution textured model (NXT)
 """
 class TaskNxt(TaskNestedView):
-    def head(self, request, pk=None, project_pk=None):
-        task = self.get_and_check_task(request, pk)
-        nxt_path = task.get_nxt_path()
-        if nxt_path is None or not os.path.isfile(nxt_path):
-            raise exceptions.NotFound(_("Asset does not exist"))
-
-        # Postpone the cache cleanup
-        try:
-            os.utime(task.get_task_assets_cache())
-        except OSError:
-            pass
-
-        response = HttpResponse(status=status.HTTP_200_OK)
-        response['Content-Length'] = os.path.getsize(nxt_path)
-        response['Accept-Ranges'] = 'bytes'
-        return response
-
     def get(self, request, pk=None, project_pk=None):
         task = self.get_and_check_task(request, pk)
         nxt_path = task.get_nxt_path()
@@ -789,6 +772,12 @@ class TaskNxtBuild(TaskNestedView):
             raise exceptions.ValidationError(detail=_("Task is missing a textured model"))
 
         if os.path.isfile(task.get_nxt_path()):
+            # Postpone the cache cleanup
+            try:
+                os.utime(task.get_task_assets_cache())
+            except OSError:
+                pass
+
             return Response({'celery_task_id': None, 'built': True}, status=status.HTTP_200_OK)
 
         # Only one build per task

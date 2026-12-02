@@ -34,7 +34,7 @@ class TestNxt(BootTestCase):
 
         try:
             # No NXT exists
-            res = client.head("/api/projects/{}/tasks/{}/textured_model/nxt/".format(project.id, task.id))
+            res = client.get("/api/projects/{}/tasks/{}/textured_model/nxt/".format(project.id, task.id))
             self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND)
 
             # Can build
@@ -52,7 +52,7 @@ class TestNxt(BootTestCase):
             self.assertIsNone(worker_tasks.redis_client.get('nxt_lock_{}'.format(task.id)))
 
             # Asset should exist
-            res = client.head("/api/projects/{}/tasks/{}/textured_model/nxt/".format(project.id, task.id))
+            res = client.get("/api/projects/{}/tasks/{}/textured_model/nxt/".format(project.id, task.id))
             self.assertEqual(res.status_code, status.HTTP_200_OK)
             self.assertGreater(int(res['Content-Length']), 0)
 
@@ -72,7 +72,6 @@ class TestNxt(BootTestCase):
 
             # Other users cannot access / build NXTs
             for c in (APIClient(), other_client):
-                self.assertEqual(c.head("/api/projects/{}/tasks/{}/textured_model/nxt/".format(project.id, task.id)).status_code, status.HTTP_404_NOT_FOUND)
                 self.assertEqual(c.get("/api/projects/{}/tasks/{}/textured_model/nxt/".format(project.id, task.id)).status_code, status.HTTP_404_NOT_FOUND)
                 self.assertEqual(c.post("/api/projects/{}/tasks/{}/textured_model/nxt/build".format(project.id, task.id)).status_code, status.HTTP_404_NOT_FOUND)
 
@@ -82,7 +81,6 @@ class TestNxt(BootTestCase):
             # Unless we share
 
             anon_client = APIClient()
-            self.assertEqual(anon_client.head("/api/projects/{}/tasks/{}/textured_model/nxt/".format(project.id, task.id)).status_code, status.HTTP_200_OK)
             self.assertEqual(anon_client.get("/api/projects/{}/tasks/{}/textured_model/nxt/".format(project.id, task.id)).status_code, status.HTTP_200_OK)
             self.assertEqual(anon_client.post("/api/projects/{}/tasks/{}/textured_model/nxt/build".format(project.id, task.id)).status_code, status.HTTP_200_OK)
 
@@ -106,7 +104,7 @@ class TestNxt(BootTestCase):
             self.assertIsNotNone(res.data.get('error'))
 
             # There shoul be no model available
-            res = client.head("/api/projects/{}/tasks/{}/textured_model/nxt/".format(project.id, task.id))
+            res = client.get("/api/projects/{}/tasks/{}/textured_model/nxt/".format(project.id, task.id))
             self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND)
             self.assertFalse(os.path.isfile(task.get_nxt_path() + ".tmp"))
         finally:
