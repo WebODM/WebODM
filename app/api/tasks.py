@@ -789,7 +789,7 @@ class TaskNxtBuild(TaskNestedView):
             raise exceptions.ValidationError(detail=_("Task is missing a textured model"))
 
         if os.path.isfile(task.get_nxt_path()):
-            return Response({'celery_task_id': None}, status=status.HTTP_200_OK)
+            return Response({'celery_task_id': None, 'built': True}, status=status.HTTP_200_OK)
 
         # Only one build per task
         lock_id = 'nxt_lock_{}'.format(task.id)
