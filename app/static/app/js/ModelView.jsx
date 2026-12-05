@@ -1293,7 +1293,7 @@ class ModelView extends React.Component {
   loadNxtModel = (fallback) => {
     this.buildNxt((err, built) => {
         if (err) fallback(err);
-        else this.loadNxt(this.nxtFilePath(), fallback, built ? 0 : 60);
+        else this.loadNxt(this.nxtFilePath(), fallback, built ? 0 : 20);
     });
   }
 
@@ -1305,7 +1305,7 @@ class ModelView extends React.Component {
     const done = (err, built) => {
         clearTimeout(this.slowBuildTimeout);
         if (err) this.setState({texModelSlowBuild: false});
-        else if (!built) this.setState({texModelLoadProgress: 60});
+        else if (!built) this.setState({texModelLoadProgress: 20});
         cb(err, built);
     };
 
@@ -1321,7 +1321,7 @@ class ModelView extends React.Component {
         Workers.waitForCompletion(res.celery_task_id, err => {
             done(err ? new Error(err) : undefined);
         }, (status, progress) => {
-            this.setState({texModelLoadProgress: Math.round(progress * 0.6)});
+            this.setState({texModelLoadProgress: Math.round(progress * 0.2)});
         });
     }).fail(xhr => {
         done(new Error(xhr.statusText));
