@@ -237,6 +237,22 @@ def part(
                     col_off=0, row_off=0, width=vrt_width, height=vrt_height
                 )
 
+    vrt_options = vrt_options or {}
+
+    if kwargs.get("resampling_method") == "cubic":
+        vrt_options["num_threads"] = 2
+        if (
+            height
+            and width
+            and width < vrt_width < 2 * width
+            and height < vrt_height < 2 * height
+        ):
+            vrt_transform = rasterio.transform.from_bounds(*bounds, width, height)
+            vrt_width = width
+            vrt_height = height
+            window = windows.Window(col_off=0, row_off=0, width=width, height=height)
+            vrt_options.update({"XSCALE": 1, "YSCALE": 1})
+
     if padding > 0 and not is_aligned(src_dst, bounds, out_height, out_width, dst_crs):
         vrt_transform = vrt_transform * Affine.translation(-padding, -padding)
         orig_vrt_height = vrt_height
@@ -250,7 +266,6 @@ def part(
             height=orig_vrt_height,
         )
 
-    vrt_options = vrt_options or {}
     vrt_options.update(
         {
             "crs": dst_crs,
@@ -261,14 +276,15 @@ def part(
     )
 
     try:
-        return read(
-            src_dst,
-            out_height,
-            out_width,
-            window=window,
-            vrt_options=vrt_options,
-            **kwargs,
-        )
+        with rasterio.Env(WARP_THREAD_CHUNK_SIZE=16384):
+            return read(
+                src_dst,
+                out_height,
+                out_width,
+                window=window,
+                vrt_options=vrt_options,
+                **kwargs,
+            )
     finally:
         if ovr_dst is not None:
             ovr_dst.close()
