@@ -481,7 +481,7 @@ class Tiles(TaskNestedView):
             if nodata is None and tile_type == 'orthophoto' and not has_alpha:
                 nodata = 0
 
-            resampling = "bilinear"
+            resampling = "cubic" if tile_type == "orthophoto" and expr is None else "bilinear"
             padding = 0
             tile_buffer = None
 
