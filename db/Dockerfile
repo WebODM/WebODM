@@ -24,7 +24,7 @@ RUN wget -q https://github.com/WebODM/WebODM/releases/download/v1.9.2/postgresql
     make -j$(nproc) > /dev/null && \
     make install > /dev/null
 
-RUN wget -q https://download.osgeo.org/proj/proj-$PROJ4_VERSION.tar.gz && \
+RUN wget -q https://github.com/WebODM/WebODM/releases/download/v4.1.1/proj-$PROJ4_VERSION.tar.gz && \
     echo "$PROJ4_SHA256  proj-$PROJ4_VERSION.tar.gz" | sha256sum -c && \
     tar -zxf proj-$PROJ4_VERSION.tar.gz && \
     cd proj-$PROJ4_VERSION && \
