@@ -242,6 +242,7 @@ const OPTION_GROUP_MAP = {
     
     // Tile Exports
     '3d-tiles': { group: 'tiles', subgroup: 'tiles-opts' },
+    '3d-tiles-compression': { group: 'tiles', subgroup: 'tiles-opts' },
     'tiles': { group: 'tiles', subgroup: 'tiles-opts' },
     
     // System & Pipeline Control
