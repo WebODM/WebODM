@@ -138,6 +138,7 @@ camera_filters = [
     'NGB',
     'NRG',
     'NRB',
+    'RN',
 
     'RGBN',
     'RGNRe',

@@ -272,7 +272,7 @@ class Map extends React.Component {
               color_map: 'magma'
             };
           }else if (meta.task && meta.task.orthophoto_bands){
-            let formula = this.hasBands(["red", "green", "nir"], meta.task.orthophoto_bands) ? "NDVI" : "VARI";
+            let formula = this.hasBands(["red", "nir"], meta.task.orthophoto_bands) ? "NDVI" : "VARI";
             queryParams = {
               formula,
               bands: 'auto',
