@@ -811,7 +811,14 @@ class TaskListItem extends React.Component {
     let showEditLink = false;
 
     if (task.last_error){
-      statusLabel = getStatusLabel(task.last_error, 'error');
+      let lastError = task.last_error;
+      const failedCode = lastError.match(/^Processing failed \((-?\d+)\)$/);
+      if (lastError === "Cannot process dataset") lastError = _("Cannot process dataset");
+      else if (lastError === "Not enough memory") lastError = _("Not enough memory");
+      else if (lastError === "Unsupported CPU") lastError = _("Unsupported CPU");
+      else if (lastError === "Installation issue") lastError = _("Installation issue");
+      else if (failedCode) lastError = interpolate(_("Processing failed (%(code)s)"), { code: failedCode[1] });
+      statusLabel = getStatusLabel(lastError, 'error');
     }else if (!task.processing_node && !imported && this.props.hasPermission("change") && task.status !== statusCodes.COMPLETED){
       statusLabel = getStatusLabel(_("Set a processing node"));
       statusIcon = "far fa-hourglass";
