@@ -131,8 +131,12 @@ def build_plugins():
                         'entry_json': json.dumps(entry)
                     })
 
-                    with open(plugin.get_path('public/webpack.config.js'), 'w') as f:
-                        f.write(wpc_content)
+                    try:
+                        with open(plugin.get_path('public/webpack.config.js'), 'w') as f:
+                            f.write(wpc_content)
+                    except OSError:
+                        # The application directory might be read-only
+                        logger.info("Skipped writing webpack.config.js for {}".format(plugin))
             else:
                 logger.warning(
                     "Cannot generate webpack.config.js for {}, a path is missing: {}".format(plugin, ' '.join(build_paths)))
