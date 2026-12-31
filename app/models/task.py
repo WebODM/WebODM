@@ -5,7 +5,7 @@ import time
 import struct
 import zlib
 import tempfile
-from datetime import datetime, timezone as dt_timezone
+from datetime import datetime, timezone as dt_timezone, timedelta
 import uuid as uuid_module
 from zipstream.ng import ZipStream
 
@@ -26,7 +26,7 @@ Image.MAX_IMAGE_PIXELS = 4096000000
 from django.contrib.postgres import fields
 from django.core.files.uploadedfile import InMemoryUploadedFile
 from django.core.exceptions import ValidationError, SuspiciousFileOperation
-from django.db import models
+from django.db import models, router
 from django.db import transaction
 from django.db import connection
 from django.utils import timezone
@@ -59,6 +59,14 @@ from app.classes.console import Console
 
 logger = logging.getLogger('app.logger')
 redis_client = redis.Redis.from_url(settings.CELERY_BROKER_URL)
+
+# Seconds after which an unfinished upload claim is considered stale, so a
+# killed worker cannot block the task forever. Renewed on upload progress.
+UPLOAD_CLAIM_TIMEOUT = 30 * 60
+
+# Internal upload-claim fields: managed exclusively through atomic queryset
+# updates, never persisted by a regular Task.save() of a stale instance.
+UPLOAD_CLAIM_FIELDS = ("upload_claimed_at", "upload_claim_token", "upload_node_uuid")
 
 
 class TaskInterruptedException(Exception):
@@ -269,6 +277,15 @@ class Task(models.Model):
                                         help_text=_("Value between 0 and 1 indicating the upload progress of this task's files to the processing node"),
                                         verbose_name=_("Upload Progress"),
                                         blank=True)
+    upload_claimed_at = models.DateTimeField(null=True, blank=True, default=None,
+                                        help_text=_("Last time a worker claimed the upload step, used to prevent concurrent duplicate uploads"),
+                                        verbose_name=_("Upload claimed at"))
+    upload_claim_token = models.CharField(max_length=36, null=True, blank=True, default=None,
+                                        help_text=_("Token identifying the worker that currently owns the upload step"),
+                                        verbose_name=_("Upload claim token"))
+    upload_node_uuid = models.CharField(max_length=36, null=True, blank=True, default=None,
+                                        help_text=_("Node task uuid reserved for the current upload claim, used to recover or clean up after a worker crash"),
+                                        verbose_name=_("Upload node uuid"))
     resize_progress = models.FloatField(default=0.0,
                                         help_text=_("Value between 0 and 1 indicating the resize progress of this task's images"),
                                         verbose_name=_("Resize Progress"),
@@ -372,6 +389,24 @@ class Task(models.Model):
 
         self.clean()
         self.validate_unique()
+
+        # Regular saves must not overwrite the atomic upload claim. Preserve
+        # Django's non-PK, non-generated and deferred-field save semantics.
+        force_insert = kwargs.get('force_insert', args[0] if args else False)
+        update_fields = kwargs.get('update_fields', args[3] if len(args) >= 4 else None)
+        if not self._state.adding and self.pk is not None and not force_insert and update_fields is None:
+            using = kwargs.get('using', args[2] if len(args) >= 3 else None)
+            using = using or router.db_for_write(self.__class__, instance=self)
+            deferred = self.get_deferred_fields() if using == self._state.db else set()
+            update_fields = [
+                f.attname for f in self._meta.concrete_fields
+                if not f.primary_key and not f.generated
+                and f.name not in UPLOAD_CLAIM_FIELDS and f.attname not in deferred
+            ]
+            if len(args) >= 4:
+                args = (*args[:3], update_fields, *args[4:])
+            else:
+                kwargs['update_fields'] = update_fields
 
         super(Task, self).save(*args, **kwargs)
     
@@ -483,6 +518,10 @@ class Task(models.Model):
                 if set_new_name:
                     task.name = gettext('Copy of %(task)s') % {'task': self.name}
                 task.created_at = timezone.now()
+                # A copy must not inherit an in-flight upload claim.
+                task.upload_claimed_at = None
+                task.upload_claim_token = None
+                task.upload_node_uuid = None
                 task.save()
                 task.refresh_from_db()
 
@@ -689,6 +728,158 @@ class Task(models.Model):
         self.pending_action = None
         self.save()
 
+    def _remove_node_task(self, node_uuid):
+        """Best-effort removal of a task on the processing node (ignores errors)."""
+        if not node_uuid or self.processing_node is None:
+            return
+        try:
+            self.processing_node.remove_task(node_uuid)
+        except Exception:
+            pass
+
+    def _discard_upload_task(self, claim_token, node_uuid):
+        # Serialize cleanup with the claim's compare-and-set. An expired
+        # worker must not delete a node task that another worker adopted.
+        if not node_uuid:
+            return
+        with transaction.atomic():
+            current = Task.objects.select_for_update().filter(pk=self.pk).first()
+            if current is not None:
+                if current.uuid == node_uuid:
+                    return
+                if current.upload_node_uuid == node_uuid:
+                    if current.upload_claim_token != claim_token:
+                        return
+                    self._remove_node_task(node_uuid)
+                    # Invalidate any takeover based on the old reserved UUID.
+                    Task.objects.filter(pk=self.pk).update(upload_node_uuid=None)
+                    return
+            # The old UUID is no longer reserved or attached to this task.
+            self._remove_node_task(node_uuid)
+
+    def _discard_pending_upload(self):
+        # A killed worker may have created a remote task before recording
+        # its UUID. Cancel/remove/restart must also retire that reservation.
+        with transaction.atomic():
+            current = Task.objects.select_for_update().filter(pk=self.pk).first()
+            if current is None or current.pending_action != self.pending_action:
+                return False
+            if current.upload_node_uuid and current.upload_node_uuid != current.uuid:
+                current._remove_node_task(current.upload_node_uuid)
+            Task.objects.filter(pk=self.pk).update(
+                upload_claimed_at=None, upload_claim_token=None, upload_node_uuid=None)
+            self.refresh_from_db()
+            return True
+
+    def _claim_upload_step(self):
+        """Atomically claim the upload step for this task.
+
+        Returns ``(claim_token, node_uuid, None)`` when this worker may upload,
+        ``(None, None, adopted_uuid)`` when a stale claim's node task was
+        recovered instead, or ``None`` if another worker owns the upload or
+        the stale claim could not be recovered safely (retried later).
+
+        The node task uuid is persisted with the claim, so if this worker dies
+        mid-upload the next worker can inspect/finish/clean the remote task
+        instead of leaking it as an orphan.
+        """
+        now = timezone.now()
+        stale_before = now - timedelta(seconds=UPLOAD_CLAIM_TIMEOUT)
+        claim_token = uuid_module.uuid4().hex
+        node_uuid = str(uuid_module.uuid4())
+
+        base = Task.objects.filter(
+            pk=self.id, uuid='', status__isnull=True,
+            pending_action__isnull=True,
+            processing_node=self.processing_node_id,
+        )
+
+        # 1) Fresh claim.
+        if base.filter(upload_claimed_at__isnull=True).update(
+                upload_claimed_at=now, upload_claim_token=claim_token,
+                upload_node_uuid=node_uuid) == 1:
+            return claim_token, node_uuid, None
+
+        # 2) Stale claim left behind by a dead/expired worker: inspect the
+        #    remote node task before replacing the claim.
+        old = base.filter(upload_claimed_at__lt=stale_before).values(
+            'upload_claimed_at', 'upload_claim_token', 'upload_node_uuid').first()
+        if old is None:
+            return None
+
+        old_uuid = old['upload_node_uuid']
+        adopt_uuid = None
+        remove_old_uuid = False
+        if old_uuid:
+            try:
+                info = self.processing_node.get_task_info(old_uuid)
+                if info.status.value in (status_codes.QUEUED, status_codes.RUNNING,
+                                         status_codes.COMPLETED):
+                    adopt_uuid = old_uuid
+                else:
+                    # Do not delete before winning the compare-and-set:
+                    # the original worker might have renewed its claim.
+                    remove_old_uuid = True
+            except NodeResponseError as e:
+                if 'not found' not in str(e).lower():
+                    logger.warning("Cannot check remote task {} for {} ({}); retrying later".format(old_uuid, self, e))
+                    return None
+            except NodeServerError as e:
+                if '404' not in str(e):
+                    logger.warning("Cannot check remote task {} for {} ({}); retrying later".format(old_uuid, self, e))
+                    return None
+            except Exception as e:
+                logger.warning("Cannot check remote task {} for {} ({}); retrying later".format(old_uuid, self, e))
+                return None
+
+        # Compare-and-set on the exact stale claim, so only one taker wins.
+        cas = base.filter(
+            upload_claimed_at=old['upload_claimed_at'],
+            upload_claim_token=old['upload_claim_token'],
+            upload_node_uuid=old_uuid,
+        )
+        if adopt_uuid:
+            updated = cas.update(uuid=adopt_uuid, upload_progress=1.0,
+                                 upload_claimed_at=None, upload_claim_token=None,
+                                 upload_node_uuid=None)
+            if updated == 1:
+                self.refresh_from_db()
+                return None, None, adopt_uuid
+            return None
+
+        updated = cas.update(upload_claimed_at=now, upload_claim_token=claim_token,
+                             upload_node_uuid=node_uuid)
+        if updated == 1:
+            if remove_old_uuid:
+                self._discard_upload_task(old['upload_claim_token'], old_uuid)
+            return claim_token, node_uuid, None
+        return None
+
+    def _fail_claimed_upload(self, claim_token, error):
+        """Atomically fail a task whose upload failed and release the claim.
+
+        A single UPDATE guarded by the claim token, uuid, status, pending
+        action and processing node: a worker that lost its claim can never
+        overwrite a newer claim, uuid, pending action or task status via
+        set_failure().
+        """
+        message = str(error)
+        logger.error("FAILURE FOR {}: {}".format(self, message))
+        updated = Task.objects.filter(
+            pk=self.id, uuid='', status__isnull=True,
+            pending_action__isnull=True,
+            processing_node=self.processing_node_id,
+            upload_claim_token=claim_token,
+        ).update(status=status_codes.FAILED, last_error=message,
+                 pending_action=None,
+                 upload_claimed_at=None, upload_claim_token=None,
+                 upload_node_uuid=None)
+        if updated:
+            self.refresh_from_db()
+        else:
+            logger.warning("{} lost its upload claim; ignoring upload error: {}".format(self, message))
+        return updated
+
     def process(self):
         """
         This method contains the logic for processing tasks asynchronously
@@ -744,42 +935,105 @@ class Task(models.Model):
             if self.processing_node:
                 # Need to process some images (UUID not yet set and task doesn't have pending actions)?
                 if not self.uuid and self.pending_action is None and self.status is None:
-                    
-                    logger.info("Processing... {}".format(self))
 
-                    images_path = self.task_path()
-                    images = [os.path.join(images_path, i) for i in self.scan_images()]
+                    # Atomically claim the upload step so a second worker
+                    # (e.g. after the redis lock expired during a long upload
+                    # or after a redis hiccup) cannot start a duplicate upload.
+                    claim = self._claim_upload_step()
+                    if claim is None:
+                        logger.info("Upload of {} is already claimed by another worker, skipping".format(self))
+                        return
+                    claim_token, node_uuid, adopted_uuid = claim
 
-                    # Track upload progress, but limit the number of DB updates
-                    # to every 2 seconds (and always record the 100% progress)
-                    last_update = 0
-                    def callback(progress):
-                        nonlocal last_update
+                    if adopted_uuid is not None:
+                        # The previous worker died after creating the node
+                        # task: keep processing it instead of uploading a
+                        # duplicate (the status sync below will pick it up).
+                        logger.info("{} adopted existing node task {}".format(self, adopted_uuid))
+                    else:
+                        try:
+                            logger.info("Processing... {}".format(self))
 
-                        time_has_elapsed = time.time() - last_update >= 2
-                        if time_has_elapsed:
-                            testWatch.manual_log_call("Task.process.callback")
-                            self.check_if_canceled()
-                            Task.objects.filter(pk=self.id).update(upload_progress=float(progress) / 100.0)
-                            last_update = time.time()
+                            images_path = self.task_path()
+                            images = [os.path.join(images_path, i) for i in self.scan_images()]
 
-                    # This takes a while
-                    try:
-                        uuid = self.processing_node.process_new_task(images, self.name, self.options, callback)
-                    except NodeConnectionError as e:
-                        # If we can't create a task because the node is offline
-                        # We want to fail instead of trying again
-                        raise NodeServerError(gettext('Connection error: %(error)s') % {'error': str(e)})
+                            # Track upload progress, but limit the number of DB updates
+                            # to every 2 seconds (and always record the 100% progress)
+                            last_update = 0
+                            def callback(progress):
+                                nonlocal last_update
 
-                    # Refresh task object before committing change
-                    self.refresh_from_db()
-                    self.upload_progress = 1.0
-                    self.uuid = uuid
-                    self.save()
+                                time_has_elapsed = time.time() - last_update >= 2
+                                if time_has_elapsed:
+                                    testWatch.manual_log_call("Task.process.callback")
+                                    self.check_if_canceled()
+                                    # Renew only our own claim (never touch a new owner's)
+                                    renewed = Task.objects.filter(pk=self.id, upload_claim_token=claim_token).update(
+                                        upload_progress=float(progress) / 100.0,
+                                        upload_claimed_at=timezone.now())
+                                    if renewed != 1:
+                                        raise TaskInterruptedException('Upload claim lost')
+                                    last_update = time.time()
 
-                    # TODO: log process has started processing
+                            # This takes a while
+                            try:
+                                uuid = self.processing_node.process_new_task(
+                                    images, self.name, self.options, callback, task_uuid=node_uuid)
+                            except NodeConnectionError as e:
+                                self._discard_upload_task(claim_token, node_uuid)
+                                # If we can't create a task because the node is offline
+                                # We want to fail instead of trying again
+                                raise NodeServerError(gettext('Connection error: %(error)s') % {'error': str(e)})
+                            except BaseException:
+                                # The node may have created a task before the upload
+                                # failed, was canceled or was interrupted: remove
+                                # it so it cannot linger as an untracked task.
+                                self._discard_upload_task(claim_token, node_uuid)
+                                raise
+
+                            # Only the current claim owner may store the uuid, and
+                            # the task must still be waiting for upload (e.g. not
+                            # canceled while the upload was running).
+                            updated = Task.objects.filter(
+                                pk=self.id, uuid='', status__isnull=True,
+                                pending_action__isnull=True,
+                                processing_node=self.processing_node_id,
+                                upload_claim_token=claim_token,
+                            ).update(uuid=uuid, upload_progress=1.0,
+                                     upload_claimed_at=None, upload_claim_token=None,
+                                     upload_node_uuid=None)
+                            if updated == 1:
+                                # Refresh task object before committing change
+                                self.refresh_from_db()
+                            else:
+                                logger.warning("{} lost its upload claim; checking cleanup of node task {}".format(self, uuid))
+                                self._discard_upload_task(claim_token, uuid)
+                                return
+
+                            # TODO: log process has started processing
+                        except (NodeServerError, NodeResponseError) as e:
+                            if is_dns_resolution_problem(e):
+                                # Preserve the original DNS recovery/retry in
+                                # the outer handler: the finally block below
+                                # releases our claim and the task is retried
+                                # on a later tick.
+                                raise
+                            # Fail atomically in a single UPDATE guarded by the
+                            # claim token and task state, so the outer
+                            # set_failure() can never overwrite a newer claim,
+                            # uuid or task status.
+                            self._fail_claimed_upload(claim_token, e)
+                            return
+                        finally:
+                            # Release the claim only if we still own it.
+                            Task.objects.filter(pk=self.id, upload_claim_token=claim_token).update(
+                                upload_claimed_at=None, upload_claim_token=None,
+                                upload_node_uuid=None)
 
             if self.pending_action is not None:
+                if self.pending_action in (pending_actions.CANCEL, pending_actions.RESTART, pending_actions.REMOVE):
+                    if not self._discard_pending_upload():
+                        return
                 if self.pending_action == pending_actions.CANCEL:
                     # Do we need to cancel the task on the processing node?
                     logger.info("Canceling {}".format(self))

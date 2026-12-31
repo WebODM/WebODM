@@ -101,7 +101,7 @@ class TaskSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = models.Task
-        exclude = ('orthophoto_extent', 'dsm_extent', 'dtm_extent', )
+        exclude = ('orthophoto_extent', 'dsm_extent', 'dtm_extent', 'upload_claimed_at', 'upload_claim_token', 'upload_node_uuid', )
         read_only_fields = ('processing_time', 'status', 'last_error', 'created_at', 'pending_action', 'available_assets', 'size', )
 
 

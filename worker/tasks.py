@@ -27,9 +27,85 @@ from app import splats
 from django.utils import timezone
 from datetime import timedelta
 import redis
+from uuid import uuid4
 
 logger = get_task_logger("app.logger")
-redis_client = redis.Redis.from_url(settings.CELERY_BROKER_URL)
+redis_client = redis.Redis.from_url(
+    settings.CELERY_BROKER_URL,
+    socket_timeout=10,
+    socket_connect_timeout=10,
+)
+
+# Redis lock lifetime (seconds). The lock is renewed every 5s while a worker
+# is processing the task; a dead worker's lock expires on its own.
+TASK_LOCK_TIMEOUT = 60
+
+# Compare-and-update operations must be atomic, otherwise a worker whose lock
+# expired could extend or delete the lock of the worker that took over.
+_RENEW_LOCK_SCRIPT = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('pexpire', KEYS[1], ARGV[2])
+end
+return 0
+"""
+_RELEASE_LOCK_SCRIPT = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+end
+return 0
+"""
+_REPLACE_LEGACY_LOCK_SCRIPT = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    redis.call('set', KEYS[1], ARGV[2], 'PX', ARGV[3])
+    return 1
+end
+return 0
+"""
+
+
+def _renew_task_lock(lock_id, lock_token):
+    """Atomically extend our own lock. Returns False if we no longer own it."""
+    return bool(redis_client.eval(_RENEW_LOCK_SCRIPT, 1, lock_id, lock_token, TASK_LOCK_TIMEOUT * 1000))
+
+
+def _release_task_lock(lock_id, lock_token):
+    """Atomically release the lock, only if we still own it."""
+    try:
+        redis_client.eval(_RELEASE_LOCK_SCRIPT, 1, lock_id, lock_token)
+    except redis.exceptions.RedisError:
+        # Ignore errors, the lock will expire at some point
+        pass
+
+
+def _acquire_task_lock(lock_id, lock_token):
+    """Acquire lock_id for lock_token. Returns True if this worker owns the lock."""
+    if redis_client.set(lock_id, lock_token, nx=True, ex=TASK_LOCK_TIMEOUT):
+        return True
+
+    # Lock is held by someone else. Older workers store a unix timestamp with
+    # no TTL; only take those over once their timestamp is stale.
+    try:
+        ttl = redis_client.ttl(lock_id)
+    except redis.exceptions.RedisError:
+        return False
+    if ttl != -1:
+        return False
+
+    legacy_value = redis_client.get(lock_id)
+    if legacy_value is None:
+        # Released between our SET and GET: retry once atomically.
+        return bool(redis_client.set(lock_id, lock_token, nx=True, ex=TASK_LOCK_TIMEOUT))
+    try:
+        legacy_timestamp = float(legacy_value.decode() if isinstance(legacy_value, bytes) else legacy_value)
+    except (TypeError, ValueError):
+        return False
+    if time.time() - legacy_timestamp <= 30:
+        return False
+
+    logger.warning("Task {} has an expired lock! This could mean that WebODM is running out of memory. Check your server configuration.".format(lock_id[len('task_lock_'):]))
+    # Take over only if the stale value has not been replaced in the meantime.
+    return bool(redis_client.eval(_REPLACE_LEGACY_LOCK_SCRIPT, 1, lock_id, legacy_value,
+                                  lock_token, TASK_LOCK_TIMEOUT * 1000))
 
 # What class to use for async results, since during testing we need to mock it
 TestSafeAsyncResult = worker.celery.MockAsyncResult if settings.TESTING else app.AsyncResult
@@ -121,33 +197,47 @@ def setInterval(interval, func, *args):
     stopped = Event()
     def loop():
         while not stopped.wait(interval):
-            func(*args)
+            try:
+                func(*args)
+            except Exception as e:
+                # A transient failure (e.g. redis hiccup) must not kill the
+                # monitor thread, otherwise the lock stops being renewed.
+                logger.warning("Periodic callback failed: {}".format(e))
     t = Thread(target=loop)
     t.daemon = True
     t.start()
-    return stopped.set
+
+    def stop():
+        stopped.set()
+        # Wait for the monitor thread to exit, so it cannot run another
+        # renewal (or anything else) after the caller has released the lock.
+        t.join(timeout=max(5, interval + 5))
+    return stop
 
 @app.task(ignore_result=True, time_limit=settings.WORKERS_MAX_TIME_LIMIT)
 def process_task(taskId):
     lock_id = 'task_lock_{}'.format(taskId)
     cancel_monitor = None
-    delete_lock = True
+    acquired = False
+    lock_token = uuid4().hex
 
     try:
-        task_lock_last_update = redis_client.getset(lock_id, time.time())
-        if task_lock_last_update is not None:
-            # Check if lock has expired
-            if time.time() - float(task_lock_last_update) <= 30:
-                # Locked
-                delete_lock = False
-                return
-            else:
-                # Expired
-                logger.warning("Task {} has an expired lock! This could mean that WebODM is running out of memory. Check your server configuration.".format(taskId))
+        # Atomic acquire with TTL: a dead worker's lock expires on its own.
+        if not _acquire_task_lock(lock_id, lock_token):
+            return
+        acquired = True
 
-        # Set lock
+        # Set lock. If the lock is lost (expired / taken over by another
+        # worker), never re-acquire it: this worker must stop touching the
+        # lock and let the new owner run the task.
+        lock_lost = [False]
         def update_lock():
-            redis_client.set(lock_id, time.time())
+            if lock_lost[0]:
+                return
+            # Renew atomically, only if we still own the lock.
+            if not _renew_task_lock(lock_id, lock_token):
+                lock_lost[0] = True
+                logger.warning("Task {} lost its lock, not renewing it anymore".format(taskId))
         cancel_monitor = setInterval(5, update_lock)
 
         try:
@@ -167,13 +257,9 @@ def process_task(taskId):
         if cancel_monitor is not None:
             cancel_monitor()
 
-        if delete_lock:
-            try:
-                redis_client.delete(lock_id)
-            except redis.exceptions.RedisError:
-                # Ignore errors, the lock will expire at some point
-                pass
-
+        if acquired:
+            # Atomic compare-and-delete: never release another worker's lock.
+            _release_task_lock(lock_id, lock_token)
 
 
 def get_pending_tasks():

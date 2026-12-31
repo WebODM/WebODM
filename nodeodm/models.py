@@ -120,7 +120,7 @@ class ProcessingNode(models.Model):
 
         return opts
 
-    def process_new_task(self, images, name=None, options=[], progress_callback=None):
+    def process_new_task(self, images, name=None, options=[], progress_callback=None, task_uuid=None):
         """
         Sends a set of images (and optional GCP file) via the API
         to start processing.
@@ -138,7 +138,7 @@ class ProcessingNode(models.Model):
 
         opts = self.options_list_to_dict(options)
 
-        task = api_client.create_task(images, opts, name, progress_callback, parallel_uploads=settings.NODE_CONNECTIONS)
+        task = api_client.create_task(images, opts, name, progress_callback, parallel_uploads=settings.NODE_CONNECTIONS, task_uuid=task_uuid)
         return task.uuid
 
     def get_task_info(self, uuid, with_output=None):
