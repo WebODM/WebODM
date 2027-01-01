@@ -159,7 +159,7 @@ export default class MeasurePopup extends React.Component {
     for (let l in this.props.map._layers){
         const layer = this.props.map._layers[l];
 
-        if (layer.options && layer.options.bounds){
+        if (layer[Symbol.for("meta")] && layer.options && layer.options.bounds){
             if (targetBounds.intersects(layer.options.bounds)){
                 intersects.push(layer);
             }
